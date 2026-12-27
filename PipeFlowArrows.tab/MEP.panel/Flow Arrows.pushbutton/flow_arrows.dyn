@@ -1,0 +1,38 @@
+{
+  "Uuid": "6161e441-60a7-4c4d-9d19-5ff7ecf3b310",
+  "IsCustomNode": false,
+  "Description": "Place the pool directional arrow at the midpoint of each eligible fitting-to-fitting pipe in the active floor plan.",
+  "Name": "Pipe Flow Arrows",
+  "ElementResolver": { "ResolutionMap": {} },
+  "Inputs": [],
+  "Outputs": [],
+  "Nodes": [
+    {
+      "ConcreteType": "PythonNodeModels.PythonNode, PythonNodeModels",
+      "NodeType": "PythonScriptNode",
+      "Id": "ceba2996-ee69-404f-a66a-913207696a26",
+      "Inputs": [],
+      "Outputs": [
+        { "Id": "9d445765-c501-4415-b00c-72f4c4b6587b", "Name": "OUT", "Description": "Placement report", "UsingDefaultValue": false, "Level": 2, "UseLevels": false, "KeepListStructure": false }
+      ],
+      "Replication": "Disabled",
+      "Description": "Inspect flow direction and place the bundled arrow.",
+      "Engine": "IronPython2",
+      "Code": "import clr\nimport imp\nimport os\nfrom System import Environment\nclr.AddReference('RevitServices')\nfrom RevitServices.Persistence import DocumentManager\n\nbundle = Environment.GetEnvironmentVariable('PIPE_FLOW_ARROWS_BUNDLE')\nif not bundle:\n    clr.AddReference('DynamoRevitDS')\n    from Dynamo.Applications import DynamoRevit\n    if str(DynamoRevit().ModelState) == 'StartedUIless':\n        raise RuntimeError('Headless execution requires the Flow Arrows launcher.')\n    bundle = os.path.dirname(DynamoRevit.RevitDynamoModel.CurrentWorkspace.FileName)\ncore = imp.load_source('pool_flow_arrows_core', os.path.join(bundle, 'flow_arrows.py'))\nOUT = core.run(DocumentManager.Instance.CurrentDBDocument, bundle)\n"
+    }
+  ],
+  "Connectors": [],
+  "Dependencies": [],
+  "NodeLibraryDependencies": [],
+  "Bindings": [],
+  "View": {
+    "Dynamo": { "ScaleFactor": 1.0, "HasRunWithoutCrash": true, "IsVisibleInDynamoLibrary": true, "Version": "2.12.1.8246", "RunType": "Manual", "RunPeriod": "1000" },
+    "NodeViews": [
+      { "ShowGeometry": false, "Name": "Inspect and Place Flow Arrows", "Id": "ceba2996-ee69-404f-a66a-913207696a26", "IsSetAsInput": false, "IsSetAsOutput": false, "Excluded": false, "X": 100.0, "Y": 100.0 }
+    ],
+    "Annotations": [],
+    "X": 0.0,
+    "Y": 0.0,
+    "Zoom": 1.0
+  }
+}

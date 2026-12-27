@@ -1,0 +1,677 @@
+# -*- coding: utf-8 -*-
+"""Dynamo/Revit 2022 implementation. The graph calls run on Revit's UI thread."""
+from collections import deque
+import json
+import math
+import os
+import re
+
+import clr
+clr.AddReference("RevitAPI")
+
+from Autodesk.Revit.DB import (
+    BuiltInCategory, ConnectorType, Domain, Element, ElementId, ElementTransformUtils,
+    ConnectorProfileType, FamilyInstance, FamilyPlacementType, FamilySymbol, FilteredElementCollector,
+    FlowDirectionType, Line, LocationCurve, LocationPoint, Transaction,
+    TransactionStatus, ViewPlan, ViewType, XYZ,
+)
+from Autodesk.Revit.DB.ExtensibleStorage import (
+    AccessLevel, Entity, Schema, SchemaBuilder,
+)
+from Autodesk.Revit.DB.Plumbing import Pipe
+from System import Environment, Guid, String
+
+FAMILY = "AMA-SP-AN-Directional Arrow"
+TARGET_VIEW = "OVERALL PIPING LAYOUT (SP-03-18-19)"
+SCHEMA_ID = Guid("4bc3d919-26a2-45ce-8972-68df15672771")
+MM_PER_FOOT = 304.8
+MIN_LENGTH = 500.0 / MM_PER_FOOT
+POSITION_TOL = 2.0 / MM_PER_FOOT
+ALIGNMENT = math.cos(math.radians(1.0))
+PAIRING_TOL = 0.01 / MM_PER_FOOT
+SCHEMATIC_SYSTEMS = {
+    "ABT_Feeding Inlet 1": 1, "ABT_Feeding Inlet 2": 1,
+    "ABT_Floor Inlet 1": 1, "ABT_Floor Inlet 2": 1,
+    "ABT_Vacuum Adapter 1": -1, "ABT_Vacuum Adapter 2": -1,
+    "ABT_Main Drain 1": -1, "ABT_Main Drain 2": -1,
+    "ABT_Main Drain 3": -1, "ABT_Main Drain 4": -1, "ABT_Main Drain 5": -1,
+}
+HEAT_PUMP_SYSTEMS = {
+    "Heat Pump Line In 1", "Heat Pump Line In 2",
+    "Heat Pump Line Out 1", "Heat Pump Line Out 2",
+}
+POOL_SYSTEMS = {
+    "floor inlet": 1, "feeding inlet": 1, "water feeder": 1,
+    "vacuum adapter": -1, "vacuum line": -1,
+    "main drain": -1, "channel drain": -1,
+}
+POOL_TERMINALS = {
+    "feeding inlet": ("feedingwaterinlet", "waterfeeder"),
+    "water feeder": ("feedingwaterinlet", "waterfeeder"),
+    "floor inlet": ("floorinlet", "inletfittings", "lnletfittings"),
+    "vacuum adapter": ("vacuumfittings", "vacuumadapter"),
+    "vacuum line": ("vacuumfittings", "vacuumadapter"),
+    "main drain": ("maindrain", "suctionfittings"),
+    "channel drain": ("channeldrain",),
+}
+
+
+def category(element):
+    return element.Category.Id.IntegerValue if element.Category else None
+
+
+def system_key(pipe):
+    system = pipe.MEPSystem
+    return system.Id.IntegerValue if system else None
+
+
+def ends(element):
+    if isinstance(element, Pipe):
+        manager = element.ConnectorManager
+    elif isinstance(element, FamilyInstance) and element.MEPModel:
+        manager = element.MEPModel.ConnectorManager
+    else:
+        return []
+    if not manager:
+        return []
+    return [connector for connector in manager.Connectors
+            if connector.Domain == Domain.DomainPiping
+            and connector.ConnectorType == ConnectorType.End]
+
+
+def connector_key(connector):
+    return (connector.Owner.Id.IntegerValue, connector.Id)
+
+
+def physical_refs(connector):
+    if not connector.IsConnected:
+        return []
+    return [other for other in connector.AllRefs
+            if other.Owner.Id != connector.Owner.Id
+            and other.Domain == Domain.DomainPiping
+            and other.ConnectorType == ConnectorType.End
+            and connector.IsConnectedTo(other)]
+
+
+def assigned_sign(connector):
+    if isinstance(connector.Owner, FamilyInstance):
+        value = connector.AssignedFlowDirection
+        if value == FlowDirectionType.In:
+            return -1
+        if value == FlowDirectionType.Out:
+            return 1
+    if abs(connector.Flow) > 1e-9:
+        if connector.Direction == FlowDirectionType.In:
+            return -1
+        if connector.Direction == FlowDirectionType.Out:
+            return 1
+    return 0
+
+
+def is_puddle_flange(element):
+    if (not isinstance(element, FamilyInstance)
+            or "puddleflange" not in re.sub(r"[^a-z]", "", element.Symbol.FamilyName.lower())):
+        return False
+    ports = ends(element)
+    return (len(ports) == 2
+            and ports[0].CoordinateSystem.BasisZ.DotProduct(ports[1].CoordinateSystem.BasisZ)
+            < -math.cos(math.radians(3.0)))
+
+
+def matching_open_ports(doc, pipe_system, gap_mm, shared_role):
+    """Pair uniquely aligned open ports without changing the physical model."""
+    open_ports, nearby, owner_systems = {}, {}, {}
+    for pipe in FilteredElementCollector(doc).OfClass(Pipe):
+        system = system_key(pipe)
+        if (shared_role and pool_role(pipe) != shared_role) or (not shared_role and system != pipe_system):
+            continue
+        neighbors = [pipe]
+        for port in ends(pipe):
+            for ref in physical_refs(port):
+                if category(ref.Owner) in (int(BuiltInCategory.OST_PipeFitting),
+                                           int(BuiltInCategory.OST_PipeAccessory)):
+                    neighbors.append(ref.Owner)
+        for element in neighbors:
+            owner_id = element.Id.IntegerValue
+            nearby[owner_id] = element
+            owner_systems.setdefault(owner_id, set()).add(system)
+    for element in nearby.values():
+        for port in ends(element):
+            if not port.IsConnected and port.Shape == ConnectorProfileType.Round:
+                open_ports[connector_key(port)] = port
+    matches = {}
+    max_gap = gap_mm / MM_PER_FOOT
+    max_offset = 0.5 / MM_PER_FOOT
+    for key, port in open_ports.items():
+        matches[key] = [other_key for other_key, other in open_ports.items()
+                        if key[0] != other_key[0]
+                        and port.Origin.DistanceTo(other.Origin) <= max_gap
+                        and (owner_systems[key[0]].intersection(owner_systems[other_key[0]])
+                             or port.Origin.DistanceTo(other.Origin) <= PAIRING_TOL)
+                        and abs(port.Radius - other.Radius) <= PAIRING_TOL
+                        and port.CoordinateSystem.BasisZ.DotProduct(other.CoordinateSystem.BasisZ)
+                        < -math.cos(math.radians(3.0))
+                        and (other.Origin - port.Origin).DotProduct(port.CoordinateSystem.BasisZ)
+                        >= -PAIRING_TOL
+                        and (other.Origin - port.Origin).CrossProduct(
+                            port.CoordinateSystem.BasisZ).GetLength() <= max_offset]
+    return {key: open_ports[others[0]] for key, others in matches.items()
+            if len(others) == 1 and matches[others[0]] == [key]}
+
+
+def trace_side(start, excluded, pipe_system, doc_cache, virtual_ports, shared_role=None):
+    """A connector graph cut at the candidate pipe and at system boundaries."""
+    pending = deque([start])
+    seen, open_ends, terminals, inferred = set(), {}, {}, set()
+    while pending:
+        connector = pending.popleft()
+        key = connector_key(connector)
+        if key[0] == excluded or key in seen:
+            continue
+        seen.add(key)
+        if len(seen) > 10000:
+            return None
+        owner = connector.Owner
+        if isinstance(owner, Pipe):
+            if system_key(owner) != pipe_system and (not shared_role or pool_role(owner) != shared_role):
+                terminals[key] = connector
+                continue
+        elif category(owner) not in (int(BuiltInCategory.OST_PipeFitting),
+                                     int(BuiltInCategory.OST_PipeAccessory)) and not is_puddle_flange(owner):
+            terminals[key] = connector
+            continue
+        if key[0] not in doc_cache:
+            doc_cache[key[0]] = ends(owner)
+        for port in doc_cache[key[0]]:
+            if connector_key(port) == key:
+                continue
+            others = physical_refs(port)
+            if not others and not port.IsConnected:
+                other = virtual_ports.get(connector_key(port))
+                if other is None:
+                    open_ends[connector_key(port)] = port
+                else:
+                    others = [other]
+                    inferred.add(tuple(sorted((port.Owner.Id.IntegerValue, other.Owner.Id.IntegerValue))))
+            pending.extend(others)
+    return seen, open_ends, terminals, inferred
+
+
+def schematic_direction(name, sides):
+    """Pool schematic 1168557: WFI/FI toward pool; drains/VA toward plant."""
+    anchors = []
+    for index, side in enumerate(sides):
+        for connector in side[1].values():
+            anchors.append((connector.Origin.Z, index, connector_key(connector)))
+        for connector in side[2].values():
+            anchors.append((connector.Origin.Z, index, connector_key(connector)))
+    if len(anchors) < 2:
+        return None, None
+    anchors.sort()
+    elevation, plant_side, anchor = anchors[0]
+    if anchor not in sides[plant_side][1]:
+        return None, None
+    # Require a unique, separated open plant endpoint rather than inferring
+    # flow from a pipe slope or from the order of the pipe's location curve.
+    if anchors[1][0] - elevation < 1000.0 / MM_PER_FOOT:
+        return None, None
+    toward_end = (1 - plant_side) if SCHEMATIC_SYSTEMS[name] == 1 else plant_side
+    return toward_end, "pool schematic; plant endpoint {}".format(anchor[0])
+
+
+def pool_role(pipe):
+    system = pipe.MEPSystem
+    if not system:
+        return None
+    name = re.sub(r"^abt ", "", re.sub(r"[^a-z]+", " ", system.Name.lower()).strip())
+    if name in POOL_SYSTEMS:
+        return name
+    system_type = pipe.Document.GetElement(system.GetTypeId())
+    name = re.sub(r"[^a-z]+", " ", Element.Name.GetValue(system_type).lower()).strip() if system_type else ""
+    return name if name in POOL_SYSTEMS else None
+
+
+def is_pool_terminal(port, role):
+    owner = port.Owner
+    if not isinstance(owner, FamilyInstance) or category(owner) not in (
+            int(BuiltInCategory.OST_PlumbingFixtures), int(BuiltInCategory.OST_PipeAccessory)):
+        return False
+    name = re.sub(r"[^a-z]", "", (owner.Symbol.FamilyName + owner.Name).lower())
+    return any(token in name for token in POOL_TERMINALS[role])
+
+
+def pipe_splices(pipe, splice_cache, gap_mm, shared_role=None):
+    system = system_key(pipe)
+    key = (shared_role or system, gap_mm)
+    if key not in splice_cache:
+        splice_cache[key] = matching_open_ports(pipe.Document, system, gap_mm, shared_role)
+    return splice_cache[key]
+
+
+def plan_distance(first, second):
+    return math.hypot(first.X - second.X, first.Y - second.Y)
+
+
+def learn_pool_boundaries(pipes, roles, doc_cache, splice_cache):
+    """Learn the plant side from circuits with physically attached pool fixtures."""
+    seen_pipes, references = set(), []
+    for pipe in pipes:
+        pipe_id = pipe.Id.IntegerValue
+        role = roles.get(pipe_id)
+        if not role or pipe_id in seen_pipes:
+            continue
+        ports = ends(pipe)
+        if len(ports) != 2:
+            continue
+        virtual_ports = pipe_splices(pipe, splice_cache, 5.0, role if role == "channel drain" else None)
+        sides = [trace_side(port, -1, system_key(pipe), doc_cache, virtual_ports, role)
+                 for port in ports]
+        if not all(sides):
+            continue
+        seen_pipes.update(key[0] for side in sides for key in side[0])
+        open_ports, terminals = {}, {}
+        for side in sides:
+            open_ports.update(side[1])
+            terminals.update(side[2])
+        fixtures = [port for port in terminals.values() if is_pool_terminal(port, role)]
+        if len(open_ports) != 1 or not fixtures or len(fixtures) != len(terminals):
+            continue
+        plant = next(iter(open_ports.values()))
+        if min(plan_distance(plant.Origin, port.Origin) for port in fixtures) >= 10.0:
+            references.append((system_key(pipe), plant, fixtures))
+    return references
+
+
+def equipment_kind(element):
+    if not isinstance(element, FamilyInstance) or category(element) != int(BuiltInCategory.OST_MechanicalEquipment):
+        return None
+    name = re.sub(r"[^a-z]", "", element.Symbol.FamilyName.lower())
+    if "sandfilter" in name:
+        return "filter"
+    if "filtrationpump" in name:
+        return "pump"
+    return None
+
+
+def model_boundary_zones(doc, view, references):
+    plants = [plant.Origin for _, plant, _ in references]
+    pools = [port.Origin for _, _, fixtures in references for port in fixtures]
+    if len({system for system, _, _ in references}) >= 2:
+        return plants, pools
+    fixtures = FilteredElementCollector(doc, view.Id).OfCategory(
+        BuiltInCategory.OST_PlumbingFixtures).OfClass(FamilyInstance)
+    pools.extend(port.Origin for fixture in fixtures for port in ends(fixture)
+                 if any(is_pool_terminal(port, role) for role in POOL_SYSTEMS))
+    if not pools:
+        return [], []
+    equipment = FilteredElementCollector(doc, view.Id).OfCategory(
+        BuiltInCategory.OST_MechanicalEquipment).OfClass(FamilyInstance)
+    filters, pumps = [], []
+    for element in equipment:
+        kind = equipment_kind(element)
+        if kind == "filter":
+            filters.extend(port.Origin for port in ends(element))
+        elif kind == "pump":
+            pumps.extend(port.Origin for port in ends(element))
+    max_room_span = 8000.0 / MM_PER_FOOT
+    common_room = [point for point in filters
+                   if any(plan_distance(point, pump) <= max_room_span for pump in pumps)
+                   and min(plan_distance(point, pool) for pool in pools) > max_room_span]
+    if not common_room:
+        return [], []
+    return plants + common_room, pools
+
+
+def model_pool_direction(role, sides, zones):
+    # The system name supplies the design direction; the graph supplies the
+    # side. Distances locate disconnected boundaries, never flow along a pipe.
+    anchors = [(index, port) for index, side in enumerate(sides) for port in side[1].values()]
+    fixture_sides = {index for index, side in enumerate(sides)
+                     for port in side[2].values() if is_pool_terminal(port, role)}
+    if role == "floor inlet":
+        # On a pool return circuit the sand-filter connection supplies the
+        # pool, even if optional UV/heating branches share the same system.
+        filters = [(index, port) for index, side in enumerate(sides)
+                   for port in side[2].values() if equipment_kind(port.Owner) == "filter"
+                   and assigned_sign(port) != -1]
+        if filters and len({index for index, _ in filters}) == 1:
+            side, port = filters[0]
+            if (1 - side) in fixture_sides:
+                return 1 - side, "pool system floor inlet; sand filter {}".format(port.Owner.Id.IntegerValue)
+    if len(anchors) == 1 and fixture_sides and not any(
+            not is_pool_terminal(port, role) for side in sides for port in side[2].values()):
+        plant_side, plant = anchors[0]
+    else:
+        plants, pools = zones
+        if not plants or not pools:
+            return None, None
+        # An actual connection to a different system provides a boundary at
+        # the interface, without treating that other circuit as the same pipe.
+        anchors.extend((index, port) for index, side in enumerate(sides)
+                       for port in side[2].values() if isinstance(port.Owner, Pipe))
+        ranked = []
+        for index, port in anchors:
+            plant_distance = min(plan_distance(port.Origin, point) for point in plants)
+            pool_distance = min(plan_distance(port.Origin, point) for point in pools)
+            ranked.append((index, port, plant_distance, pool_distance))
+        margin = 3000.0 / MM_PER_FOOT
+        plant_candidates = [row for row in ranked if row[2] <= 8000.0 / MM_PER_FOOT
+                            and row[2] + margin < row[3]]
+        if not plant_candidates or len({row[0] for row in plant_candidates}) != 1:
+            return None, None
+        plant_side, plant = min(plant_candidates, key=lambda row: row[2])[:2]
+        plant_keys = {connector_key(row[1]) for row in plant_candidates}
+        if any(connector_key(port) not in plant_keys and pool_distance + margin >= plant_distance
+               for _, port, plant_distance, pool_distance in ranked):
+            return None, None
+        if (1 - plant_side) not in fixture_sides and not any(
+                index != plant_side and pool_distance + margin < plant_distance
+                for index, _, plant_distance, pool_distance in ranked):
+            return None, None
+    toward = 1 - plant_side if POOL_SYSTEMS[role] == 1 else plant_side
+    return toward, "pool system {}; model boundary {}:{}".format(
+        role, plant.Owner.Id.IntegerValue, plant.Id)
+
+
+def flow_end(pipe, ports, fittings, doc_cache, splice_cache, project_schematic, role, zones):
+    system = pipe.MEPSystem
+    name = system.Name if system else ""
+    schematic = project_schematic and name in SCHEMATIC_SYSTEMS
+    heat_pump = project_schematic and name in HEAT_PUMP_SYSTEMS
+    pipe_system = system_key(pipe)
+    shared_role = role if role and not schematic else None
+    virtual_ports = (pipe_splices(pipe, splice_cache, 0.01) if heat_pump
+                     else pipe_splices(pipe, splice_cache, 5.0, role if role == "channel drain" else None)
+                     if role and not schematic
+                     else {})
+    sides = [trace_side(connector, pipe.Id.IntegerValue, pipe_system, doc_cache, virtual_ports, shared_role)
+             for connector in fittings]
+    if not all(sides) or sides[0][0].intersection(sides[1][0]):
+        return None, None
+    if schematic:
+        return schematic_direction(name, sides)
+    if role:
+        return model_pool_direction(role, sides, zones)
+
+    votes = set()
+    sources = set()
+    for index, side in enumerate(sides):
+        for port in side[2].values():
+            if isinstance(port.Owner, Pipe):
+                continue
+            if heat_pump and (category(port.Owner) != int(BuiltInCategory.OST_MechanicalEquipment)
+                              or "HEAT PUMP" not in port.Owner.Name.upper()):
+                continue
+            direction = assigned_sign(port)
+            if direction:
+                votes.add(1 - index if direction == 1 else index)
+                sources.add(port.Owner.Id.IntegerValue)
+        if heat_pump:
+            continue
+        pipe_sign = assigned_sign(ports[index])
+        fitting_sign = assigned_sign(fittings[index])
+        if pipe_sign:
+            votes.add(index if pipe_sign == 1 else 1 - index)
+            sources.add(pipe.Id.IntegerValue)
+        if fitting_sign:
+            votes.add(1 - index if fitting_sign == 1 else index)
+            sources.add(fittings[index].Owner.Id.IntegerValue)
+    if len(votes) != 1:
+        return None, None
+    source = "Revit connectors {}".format(",".join(map(str, sorted(sources))))
+    inferred = sides[0][3].union(sides[1][3])
+    if inferred:
+        source += "; coincident open ports " + ", ".join("{}:{}".format(*pair) for pair in sorted(inferred))
+    return votes.pop(), source
+
+
+def doc_project_has_schematic(doc):
+    from Autodesk.Revit.DB import View
+    schematic = doc.GetElement(ElementId(1168557))
+    return (isinstance(schematic, View)
+            and "SCHEMATIC FLOW DIAGRAM" in schematic.Name
+            and "SP-03-18,SP-03-19" in schematic.Name)
+
+
+def plan_projection(vector, normal):
+    return vector.Subtract(normal.Multiply(vector.DotProduct(normal)))
+
+
+def crop_contains(view, point):
+    if not view.CropBoxActive:
+        return True
+    box = view.CropBox
+    local = box.Transform.Inverse.OfPoint(point)
+    if not (box.Min.X <= local.X <= box.Max.X and box.Min.Y <= local.Y <= box.Max.Y):
+        return False
+    # The target plan has a single rectangular crop. Handle shaped/split plans
+    # as well; ray crossing is done in the crop coordinate system.
+    manager = view.GetCropRegionShapeManager()
+    if not manager.ShapeSet and not manager.Split:
+        return True
+    for loop in manager.GetCropShape():
+        corners = [box.Transform.Inverse.OfPoint(line.GetEndPoint(0)) for line in loop]
+        inside = False
+        for first, second in zip(corners, corners[1:] + corners[:1]):
+            if (first.Y > local.Y) != (second.Y > local.Y):
+                cross_x = first.X + (local.Y - first.Y) * (second.X - first.X) / (second.Y - first.Y)
+                if local.X < cross_x:
+                    inside = not inside
+        if inside:
+            return True
+    return False
+
+
+def inspect_pipes(doc, view, result):
+    cache, splice_cache, jobs = {}, {}, []
+    project_schematic = view.Name == TARGET_VIEW and doc_project_has_schematic(doc)
+    normal = view.ViewDirection
+    pipes = list(FilteredElementCollector(doc, view.Id).OfClass(Pipe))
+    roles = {pipe.Id.IntegerValue: pool_role(pipe) for pipe in pipes}
+    references = [] if project_schematic else learn_pool_boundaries(pipes, roles, cache, splice_cache)
+    zones = ([], []) if project_schematic else model_boundary_zones(doc, view, references)
+    for pipe in pipes:
+        result["visible_pipes"] += 1
+        location = pipe.Location
+        if not isinstance(location, LocationCurve) or not isinstance(location.Curve, Line):
+            continue
+        line = location.Curve
+        if line.Length < MIN_LENGTH:
+            continue
+        delta = plan_projection(line.GetEndPoint(1).Subtract(line.GetEndPoint(0)), normal)
+        if delta.GetLength() < MIN_LENGTH:
+            continue
+        point = line.Evaluate(0.5, True)
+        point = view.Origin.Add(plan_projection(point.Subtract(view.Origin), normal))
+        if not crop_contains(view, point) or pipe.IsHidden(view):
+            continue
+        ports = ends(pipe)
+        if len(ports) != 2:
+            continue
+        ports.sort(key=lambda port: port.Origin.DistanceTo(line.GetEndPoint(0)))
+        if any(ports[index].Origin.DistanceTo(line.GetEndPoint(index)) > PAIRING_TOL
+               for index in (0, 1)):
+            continue
+        refs = [physical_refs(port) for port in ports]
+        if not all(len(r) == 1 and category(r[0].Owner) == int(BuiltInCategory.OST_PipeFitting)
+                   for r in refs) or refs[0][0].Owner.Id == refs[1][0].Owner.Id:
+            continue
+        result["eligible"] += 1
+        pipe_id = pipe.Id.IntegerValue
+        end, source = flow_end(pipe, ports, [r[0] for r in refs], cache, splice_cache,
+                               project_schematic, roles[pipe_id], zones)
+        if end is None:
+            result["undetermined"].append(pipe_id)
+            continue
+        vector = delta.Normalize() if end == 1 else delta.Normalize().Negate()
+        jobs.append((pipe, point, vector, source))
+    return sorted(jobs, key=lambda job: job[0].Id.IntegerValue)
+
+
+def find_symbol(doc):
+    symbols = [symbol for symbol in FilteredElementCollector(doc).OfClass(FamilySymbol)
+               if symbol.FamilyName == FAMILY]
+    if not symbols:
+        return None
+    if len(symbols) != 1 or symbols[0].Family.FamilyPlacementType != FamilyPlacementType.ViewBased:
+        raise ValueError("Expected exactly one view-based type in " + FAMILY)
+    return symbols[0]
+
+
+def storage_schema():
+    schema = Schema.Lookup(SCHEMA_ID)
+    if schema:
+        return schema
+    builder = SchemaBuilder(SCHEMA_ID)
+    builder.SetSchemaName("PipeFlowArrowHost")
+    builder.SetReadAccessLevel(AccessLevel.Public)
+    builder.SetWriteAccessLevel(AccessLevel.Public)
+    builder.AddSimpleField("PipeUniqueId", clr.GetClrType(String))
+    return builder.Finish()
+
+
+def arrow_direction(instance, view):
+    # The inspected RFA points along its local negative Y; origin is its tip.
+    return plan_projection(instance.GetTransform().BasisY.Negate(), view.ViewDirection).Normalize()
+
+
+def validate(instance, point, vector, view):
+    location = instance.Location
+    return (isinstance(location, LocationPoint)
+            and plan_projection(location.Point.Subtract(point), view.ViewDirection).GetLength() <= POSITION_TOL
+            and arrow_direction(instance, view).DotProduct(vector) >= ALIGNMENT)
+
+
+def plan_new(doc, view, jobs, result):
+    schema = Schema.Lookup(SCHEMA_ID)
+    owner_map, arrows = {}, []
+    for element in FilteredElementCollector(doc).OwnedByView(view.Id).OfClass(FamilyInstance):
+        if element.Symbol.FamilyName != FAMILY or not isinstance(element.Location, LocationPoint):
+            continue
+        arrows.append(element)
+        if schema:
+            entity = element.GetEntity(schema)
+            if entity.IsValid():
+                host = entity.Get[String](schema.GetField("PipeUniqueId"))
+                owner_map.setdefault(host, []).append(element)
+    planned = []
+    for pipe, point, vector, source in jobs:
+        existing = owner_map.get(pipe.UniqueId, [])
+        if not existing:
+            existing = [arrow for arrow in arrows
+                        if plan_projection(arrow.Location.Point.Subtract(point),
+                                           view.ViewDirection).GetLength() <= POSITION_TOL]
+        if existing:
+            if len(existing) == 1 and validate(existing[0], point, vector, view):
+                result["existing"].append(pipe.Id.IntegerValue)
+            else:
+                result["conflicts"].append(pipe.Id.IntegerValue)
+            continue
+        planned.append((pipe, point, vector, source))
+    return planned
+
+
+def detail_visibility(doc, view, has_arrows):
+    detail_id = ElementId(BuiltInCategory.OST_DetailComponents)
+    if not has_arrows or not view.GetCategoryHidden(detail_id):
+        return None
+    if (view.ViewTemplateId != ElementId.InvalidElementId
+            or view.GetPrimaryViewId() != ElementId.InvalidElementId
+            or view.GetDependentViewIds().Count != 0
+            or not view.CanCategoryBeHidden(detail_id)):
+        raise ValueError("Detail Items are hidden. Enable them in Visibility/Graphics for this view or its view template, then rerun Flow Arrows.")
+    details = (FilteredElementCollector(doc).OwnedByView(view.Id)
+               .OfCategory(BuiltInCategory.OST_DetailComponents).WhereElementIsNotElementType())
+    if any(not isinstance(element, FamilyInstance) or element.Symbol.FamilyName != FAMILY
+           for element in details):
+        raise ValueError("Detail Items includes other details. Make the category visible before running Flow Arrows.")
+    return detail_id
+
+
+def write_arrows(doc, view, bundle, planned, show_category, mode, result):
+    tx = Transaction(doc, "Pipe Flow Arrows")
+    if tx.Start() != TransactionStatus.Started:
+        raise RuntimeError("Could not start the Revit transaction.")
+    try:
+        if show_category is not None:
+            view.SetCategoryHidden(show_category, False)
+        created = []
+        if planned:
+            symbol = find_symbol(doc)
+            if symbol is None:
+                path = os.path.join(bundle, FAMILY + ".rfa")
+                if not os.path.isfile(path):
+                    raise IOError("Arrow family file is missing: " + path)
+                if not doc.LoadFamily(path):
+                    raise RuntimeError("Revit could not load " + FAMILY)
+                symbol = find_symbol(doc)
+            if not symbol.IsActive:
+                symbol.Activate()
+            doc.Regenerate()
+            schema = storage_schema()
+            field = schema.GetField("PipeUniqueId")
+        for pipe, point, vector, source in planned:
+            instance = doc.Create.NewFamilyInstance(point, symbol, view)
+            doc.Regenerate()
+            baseline = arrow_direction(instance, view)
+            normal = view.ViewDirection
+            angle = math.atan2(normal.DotProduct(baseline.CrossProduct(vector)),
+                               baseline.DotProduct(vector))
+            if abs(angle) > 1e-8:
+                axis = Line.CreateBound(point, point.Add(normal))
+                ElementTransformUtils.RotateElement(doc, instance.Id, axis, angle)
+            entity = Entity(schema)
+            entity.Set[String](field, pipe.UniqueId)
+            instance.SetEntity(entity)
+            created.append((instance, pipe, point, vector, source))
+        doc.Regenerate()
+        for instance, pipe, point, vector, source in created:
+            if instance.OwnerViewId != view.Id or not validate(instance, point, vector, view):
+                raise RuntimeError("Arrow verification failed on pipe {}".format(pipe.Id.IntegerValue))
+            result["arrows"].append({"pipe": pipe.Id.IntegerValue,
+                                     "arrow": instance.Id.IntegerValue, "source": source})
+        status = tx.RollBack() if mode == "rehearsal" else tx.Commit()
+        expected = TransactionStatus.RolledBack if mode == "rehearsal" else TransactionStatus.Committed
+        if status != expected:
+            raise RuntimeError("Unexpected transaction status: " + str(status))
+        result["visibility_changed"] = show_category is not None and mode == "apply"
+    finally:
+        if tx.GetStatus() == TransactionStatus.Started:
+            tx.RollBack()
+        tx.Dispose()
+
+
+def run(doc, bundle):
+    mode = Environment.GetEnvironmentVariable("PIPE_FLOW_ARROWS_MODE") or "apply"
+    report = Environment.GetEnvironmentVariable("PIPE_FLOW_ARROWS_REPORT")
+    result = {"status": "error", "mode": mode, "view": None, "view_id": None,
+              "visible_pipes": 0, "eligible": 0, "existing": [], "undetermined": [],
+              "conflicts": [], "planned": [], "arrows": [], "visibility_changed": False,
+              "visibility_will_change": False}
+    try:
+        if mode not in ("preview", "rehearsal", "apply"):
+            raise ValueError("Unknown flow arrow mode: " + mode)
+        view = doc.ActiveView if doc else None
+        if not isinstance(view, ViewPlan) or view.ViewType != ViewType.FloorPlan:
+            raise ValueError("Activate the piping floor plan before running Flow Arrows.")
+        result["view"], result["view_id"] = view.Name, view.Id.IntegerValue
+        jobs = inspect_pipes(doc, view, result)
+        planned = plan_new(doc, view, jobs, result)
+        result["planned"] = [{"pipe": pipe.Id.IntegerValue, "source": source,
+                              "xy": [point.X, point.Y], "direction": [vector.X, vector.Y]}
+                             for pipe, point, vector, source in planned]
+        show_category = detail_visibility(doc, view, bool(planned or result["existing"] or result["conflicts"]))
+        result["visibility_will_change"] = show_category is not None
+        if (planned or show_category is not None) and mode != "preview":
+            write_arrows(doc, view, bundle, planned, show_category, mode, result)
+        result["status"] = {"preview": "preview", "rehearsal": "rehearsed",
+                            "apply": "applied"}[mode]
+    except Exception as error:
+        import traceback
+        result["arrows"] = []
+        result["message"] = str(error)
+        result["error"] = traceback.format_exc()
+    if report:
+        with open(report, "w") as stream:
+            json.dump(result, stream, indent=2)
+    return result
