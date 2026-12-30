@@ -691,6 +691,29 @@ def write_arrows(doc, view, bundle, planned, show_category, mode, result):
         tx.Dispose()
 
 
+def resolve_target(doc):
+    """Use the view and document passed by the launcher, not Dynamo's cached document."""
+    view_value = Environment.GetEnvironmentVariable("PIPE_FLOW_ARROWS_VIEW")
+    if not view_value:
+        return doc, doc.ActiveView
+    target = None
+    key = Environment.GetEnvironmentVariable("PIPE_FLOW_ARROWS_DOC")
+    wanted_id = int(view_value)
+    # ProjectInformation.UniqueId is shared between models started from the
+    # same template, so match the document title and the view itself instead.
+    for candidate in doc.Application.Documents:
+        if not key or candidate.Title != key:
+            continue
+        candidate_view = candidate.GetElement(ElementId(wanted_id))
+        if (isinstance(candidate_view, ViewPlan)
+                and candidate_view.ViewType == ViewType.FloorPlan):
+            target = candidate
+            break
+    if target is None:
+        raise ValueError("The active document changed. Activate the piping floor plan and try again.")
+    return target, target.GetElement(ElementId(wanted_id))
+
+
 def run(doc, bundle):
     mode = Environment.GetEnvironmentVariable("PIPE_FLOW_ARROWS_MODE") or "apply"
     report = Environment.GetEnvironmentVariable("PIPE_FLOW_ARROWS_REPORT")
@@ -701,7 +724,7 @@ def run(doc, bundle):
     try:
         if mode not in ("preview", "rehearsal", "apply"):
             raise ValueError("Unknown flow arrow mode: " + mode)
-        view = doc.ActiveView if doc else None
+        doc, view = resolve_target(doc)
         if not isinstance(view, ViewPlan) or view.ViewType != ViewType.FloorPlan:
             raise ValueError("Activate the piping floor plan before running Flow Arrows.")
         result["view"], result["view_id"] = view.Name, view.Id.IntegerValue

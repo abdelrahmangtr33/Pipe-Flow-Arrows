@@ -14,7 +14,7 @@ from pyrevit import DB, HOST_APP, forms, script
 TITLE = "Flow Arrows"
 
 
-def run_graph(uiapp, bundle, mode):
+def run_graph(uiapp, bundle, mode, view_id, document_key):
     from Autodesk.Revit.UI import Result
     if not any(assembly.GetName().Name == "DynamoRevitDS"
                for assembly in AppDomain.CurrentDomain.GetAssemblies()):
@@ -54,7 +54,8 @@ def run_graph(uiapp, bundle, mode):
     command.JournalData = settings
 
     variables = {"PIPE_FLOW_ARROWS_BUNDLE": bundle, "PIPE_FLOW_ARROWS_REPORT": report,
-                 "PIPE_FLOW_ARROWS_MODE": mode}
+                 "PIPE_FLOW_ARROWS_MODE": mode, "PIPE_FLOW_ARROWS_VIEW": str(view_id),
+                 "PIPE_FLOW_ARROWS_DOC": document_key}
     previous = {key: Environment.GetEnvironmentVariable(key) for key in variables}
     try:
         for key, value in variables.items():
@@ -88,13 +89,17 @@ def run_graph(uiapp, bundle, mode):
 def main():
     uiapp = HOST_APP.uiapp
     uidoc = uiapp.ActiveUIDocument if uiapp else None
-    if uidoc is None or uidoc.ActiveView.ViewType != DB.ViewType.FloorPlan:
+    view = uidoc.ActiveView if uidoc else None
+    if (view is None or not isinstance(view, DB.ViewPlan)
+            or view.ViewType != DB.ViewType.FloorPlan):
         forms.alert("Open a piping floor plan before running Flow Arrows.", title=TITLE)
         return
     mode = Environment.GetEnvironmentVariable("PIPE_FLOW_ARROWS_MODE") or "apply"
     output = script.get_output()
     try:
-        result, report = run_graph(uiapp, os.path.dirname(os.path.abspath(__file__)), mode)
+        result, report = run_graph(uiapp, os.path.dirname(os.path.abspath(__file__)), mode,
+                                   view.Id.IntegerValue,
+                                   uidoc.Document.Title)
         if result["status"] == "error":
             output.print_md("```text\n{}\n```".format(result["error"]))
             output.print_md("Report: `{}`".format(report))
