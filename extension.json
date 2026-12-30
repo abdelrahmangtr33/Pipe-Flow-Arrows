@@ -1,5 +1,6 @@
 {
   "type": "extension",
   "name": "PipeFlowArrows",
+  "version": "1.1.1",
   "description": "Adds a ribbon button for the Dynamo pipe flow arrow graph."
 }

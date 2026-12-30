@@ -49,8 +49,8 @@ POOL_TERMINALS = {
     "feeding inlet": ("feedingwaterinlet", "waterfeeder"),
     "water feeder": ("feedingwaterinlet", "waterfeeder"),
     "floor inlet": ("floorinlet", "inletfittings", "lnletfittings"),
-    "vacuum adapter": ("vacuumfittings", "vacuumadapter"),
-    "vacuum line": ("vacuumfittings", "vacuumadapter"),
+    "vacuum adapter": ("vacuumfittings", "vacuumadapter", "vaccumeadapter"),
+    "vacuum line": ("vacuumfittings", "vacuumadapter", "vaccumeadapter"),
     "main drain": ("maindrain", "suctionfittings"),
     "channel drain": ("channeldrain",),
 }
@@ -277,8 +277,7 @@ def learn_pool_boundaries(pipes, roles, doc_cache, splice_cache):
         if len(open_ports) != 1 or not fixtures or len(fixtures) != len(terminals):
             continue
         plant = next(iter(open_ports.values()))
-        if min(plan_distance(plant.Origin, port.Origin) for port in fixtures) >= 10.0:
-            references.append((system_key(pipe), plant, fixtures))
+        references.append((system_key(pipe), plant, fixtures))
     return references
 
 
@@ -294,6 +293,8 @@ def equipment_kind(element):
 
 
 def model_boundary_zones(doc, view, references):
+    references = [(system, plant, fixtures) for system, plant, fixtures in references
+                  if min(plan_distance(plant.Origin, port.Origin) for port in fixtures) >= 10.0]
     plants = [plant.Origin for _, plant, _ in references]
     pools = [port.Origin for _, _, fixtures in references for port in fixtures]
     if len({system for system, _, _ in references}) >= 2:
@@ -322,10 +323,58 @@ def model_boundary_zones(doc, view, references):
     return plants + common_room, pools
 
 
-def model_pool_direction(role, sides, zones):
+def drain_context(doc, view, references):
+    # Some suction grates are geometry-only families, without MEP ports.
+    fixtures = FilteredElementCollector(doc, view.Id).OfCategory(
+        BuiltInCategory.OST_PlumbingFixtures).OfClass(FamilyInstance)
+    grates = [(f.Id.IntegerValue, f.Location.Point) for f in fixtures
+              if isinstance(f.Location, LocationPoint)
+              and "suctionfittings" in re.sub(r"[^a-z]", "", f.Symbol.FamilyName.lower())
+              and not ends(f)]
+    return grates, [(system, plant) for system, plant, _ in references]
+
+
+def drain_outlet(anchors, context):
+    """Require paired risers below grates and one corroborated service outlet."""
+    grates, references = context
+    matched, outlets = set(), []
+    for side, port in anchors:
+        axis = port.CoordinateSystem.BasisZ
+        if abs(axis.Z) < 0.01:
+            outlets.append((side, port))
+            continue
+        if axis.Z < ALIGNMENT or not isinstance(port.Owner, Pipe):
+            return None, None
+        hits = [key for key, point in grates
+                if plan_distance(point, port.Origin) * MM_PER_FOOT <= 2.0
+                and 0 <= (point.Z - port.Origin.Z) * MM_PER_FOOT <= 200.0]
+        if len(hits) != 1 or hits[0] in matched:
+            return None, None
+        matched.add(hits[0])
+    if len(matched) < 2 or len(outlets) != 1:
+        return None, None
+    side, outlet = outlets[0]
+    axis = outlet.CoordinateSystem.BasisZ
+    peers = {system for system, ref in references
+             if system is not None and system != system_key(outlet.Owner)
+             and ref.CoordinateSystem.BasisZ.DotProduct(axis) >= ALIGNMENT
+             and abs(ref.Origin.Z - outlet.Origin.Z) * MM_PER_FOOT <= 5.0
+             and abs((ref.Origin - outlet.Origin).DotProduct(axis)) * MM_PER_FOOT <= 5.0
+             and plan_distance(ref.Origin, outlet.Origin) * MM_PER_FOOT <= 1500.0}
+    if len(peers) < 2:
+        return None, None
+    return side, "main drain; aligned suction grates {}; outlet {}".format(
+        sorted(matched), outlet.Owner.Id.IntegerValue)
+
+
+def model_pool_direction(role, sides, zones, drains):
     # The system name supplies the design direction; the graph supplies the
     # side. Distances locate disconnected boundaries, never flow along a pipe.
     anchors = [(index, port) for index, side in enumerate(sides) for port in side[1].values()]
+    if (role == "main drain" and drains and drains[0] and not any(side[2] for side in sides)
+            and any(plan_distance(port.Origin, point) * MM_PER_FOOT <= 2.0
+                    for _, port in anchors for _, point in drains[0])):
+        return drain_outlet(anchors, drains)
     fixture_sides = {index for index, side in enumerate(sides)
                      for port in side[2].values() if is_pool_terminal(port, role)}
     if role == "floor inlet":
@@ -373,7 +422,7 @@ def model_pool_direction(role, sides, zones):
         role, plant.Owner.Id.IntegerValue, plant.Id)
 
 
-def flow_end(pipe, ports, fittings, doc_cache, splice_cache, project_schematic, role, zones):
+def flow_end(pipe, ports, fittings, doc_cache, splice_cache, project_schematic, role, zones, drains):
     system = pipe.MEPSystem
     name = system.Name if system else ""
     schematic = project_schematic and name in SCHEMATIC_SYSTEMS
@@ -391,7 +440,7 @@ def flow_end(pipe, ports, fittings, doc_cache, splice_cache, project_schematic, 
     if schematic:
         return schematic_direction(name, sides)
     if role:
-        return model_pool_direction(role, sides, zones)
+        return model_pool_direction(role, sides, zones, drains)
 
     votes = set()
     sources = set()
@@ -470,6 +519,7 @@ def inspect_pipes(doc, view, result):
     roles = {pipe.Id.IntegerValue: pool_role(pipe) for pipe in pipes}
     references = [] if project_schematic else learn_pool_boundaries(pipes, roles, cache, splice_cache)
     zones = ([], []) if project_schematic else model_boundary_zones(doc, view, references)
+    drains = drain_context(doc, view, references) if references and "main drain" in roles.values() else None
     for pipe in pipes:
         result["visible_pipes"] += 1
         location = pipe.Location
@@ -499,7 +549,7 @@ def inspect_pipes(doc, view, result):
         result["eligible"] += 1
         pipe_id = pipe.Id.IntegerValue
         end, source = flow_end(pipe, ports, [r[0] for r in refs], cache, splice_cache,
-                               project_schematic, roles[pipe_id], zones)
+                               project_schematic, roles[pipe_id], zones, drains)
         if end is None:
             result["undetermined"].append(pipe_id)
             continue
