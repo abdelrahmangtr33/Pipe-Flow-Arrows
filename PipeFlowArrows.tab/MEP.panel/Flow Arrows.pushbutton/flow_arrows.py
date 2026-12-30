@@ -26,6 +26,8 @@ TARGET_VIEW = "OVERALL PIPING LAYOUT (SP-03-18-19)"
 SCHEMA_ID = Guid("4bc3d919-26a2-45ce-8972-68df15672771")
 MM_PER_FOOT = 304.8
 MIN_LENGTH = 500.0 / MM_PER_FOOT
+# Suction grate centers can sit slightly off the riser axis in the model.
+GRATE_ALIGN_MM = 15.0
 POSITION_TOL = 2.0 / MM_PER_FOOT
 ALIGNMENT = math.cos(math.radians(1.0))
 PAIRING_TOL = 0.01 / MM_PER_FOOT
@@ -346,7 +348,7 @@ def drain_outlet(anchors, context):
         if axis.Z < ALIGNMENT or not isinstance(port.Owner, Pipe):
             return None, None
         hits = [key for key, point in grates
-                if plan_distance(point, port.Origin) * MM_PER_FOOT <= 2.0
+                if plan_distance(point, port.Origin) * MM_PER_FOOT <= GRATE_ALIGN_MM
                 and 0 <= (point.Z - port.Origin.Z) * MM_PER_FOOT <= 200.0]
         if len(hits) != 1 or hits[0] in matched:
             return None, None
