@@ -117,6 +117,16 @@ def is_puddle_flange(element):
             < -math.cos(math.radians(3.0)))
 
 
+def aligned_open_ports(port, other, max_gap):
+    offset = other.Origin - port.Origin
+    axis = port.CoordinateSystem.BasisZ
+    return (offset.GetLength() <= max_gap
+            and abs(port.Radius - other.Radius) <= PAIRING_TOL
+            and axis.DotProduct(other.CoordinateSystem.BasisZ) < -math.cos(math.radians(3.0))
+            and offset.DotProduct(axis) >= -PAIRING_TOL
+            and offset.CrossProduct(axis).GetLength() <= 0.5 / MM_PER_FOOT)
+
+
 def matching_open_ports(doc, pipe_system, gap_mm, shared_role):
     """Pair uniquely aligned open ports without changing the physical model."""
     open_ports, nearby, owner_systems = {}, {}, {}
@@ -140,20 +150,12 @@ def matching_open_ports(doc, pipe_system, gap_mm, shared_role):
                 open_ports[connector_key(port)] = port
     matches = {}
     max_gap = gap_mm / MM_PER_FOOT
-    max_offset = 0.5 / MM_PER_FOOT
     for key, port in open_ports.items():
         matches[key] = [other_key for other_key, other in open_ports.items()
                         if key[0] != other_key[0]
-                        and port.Origin.DistanceTo(other.Origin) <= max_gap
-                        and (owner_systems[key[0]].intersection(owner_systems[other_key[0]])
-                             or port.Origin.DistanceTo(other.Origin) <= PAIRING_TOL)
-                        and abs(port.Radius - other.Radius) <= PAIRING_TOL
-                        and port.CoordinateSystem.BasisZ.DotProduct(other.CoordinateSystem.BasisZ)
-                        < -math.cos(math.radians(3.0))
-                        and (other.Origin - port.Origin).DotProduct(port.CoordinateSystem.BasisZ)
-                        >= -PAIRING_TOL
-                        and (other.Origin - port.Origin).CrossProduct(
-                            port.CoordinateSystem.BasisZ).GetLength() <= max_offset]
+                         and (owner_systems[key[0]].intersection(owner_systems[other_key[0]])
+                              or port.Origin.DistanceTo(other.Origin) <= PAIRING_TOL)
+                         and aligned_open_ports(port, other, max_gap)]
     return {key: open_ports[others[0]] for key, others in matches.items()
             if len(others) == 1 and matches[others[0]] == [key]}
 
@@ -254,6 +256,55 @@ def pipe_splices(pipe, splice_cache, gap_mm, shared_role=None):
     if key not in splice_cache:
         splice_cache[key] = matching_open_ports(pipe.Document, system, gap_mm, shared_role)
     return splice_cache[key]
+
+
+def nearby_pool_terminals(doc):
+    """Match only mutually unique open ports. Do not join model elements."""
+    fixtures = FilteredElementCollector(doc).OfCategory(
+        BuiltInCategory.OST_PlumbingFixtures).OfClass(FamilyInstance)
+    pipework = list(FilteredElementCollector(doc).OfClass(Pipe))
+    for category_id in (BuiltInCategory.OST_PipeFitting, BuiltInCategory.OST_PipeAccessory):
+        pipework.extend(FilteredElementCollector(doc).OfCategory(category_id).OfClass(FamilyInstance))
+    ports = [port for element in pipework for port in ends(element)
+             if not port.IsConnected and port.Shape == ConnectorProfileType.Round]
+    matches = {}
+    max_gap = 5.0 / MM_PER_FOOT
+    for fixture in fixtures:
+        for terminal in ends(fixture):
+            if (terminal.IsConnected or terminal.Shape != ConnectorProfileType.Round
+                    or not is_pool_terminal(terminal)):
+                continue
+            candidates = [connector_key(port) for port in ports
+                          if aligned_open_ports(port, terminal, max_gap)
+                          and aligned_open_ports(terminal, port, max_gap)]
+            for key in candidates:
+                matches.setdefault(key, []).append((terminal, len(candidates)))
+    return {key: pairs[0][0] for key, pairs in matches.items()
+            if len(pairs) == 1 and pairs[0][1] == 1}
+
+
+def direction_from_nearby_terminals(role, sides, matches):
+    service_ports, fixture_sides, inferred = [], set(), set()
+    for index, side in enumerate(sides):
+        for port in side[2].values():
+            if not is_pool_terminal(port, role):
+                return None, None
+            fixture_sides.add(index)
+        for key in side[1]:
+            fixture = matches.get(key)
+            if fixture is None:
+                service_ports.append(index)
+                continue
+            if not is_pool_terminal(fixture, role):
+                return None, None
+            fixture_sides.add(index)
+            inferred.add(fixture.Owner.Id.IntegerValue)
+    # On a branch, the service side can also reach fixtures on sibling branches.
+    if not inferred or len(service_ports) != 1 or 1 - service_ports[0] not in fixture_sides:
+        return None, None
+    plant_side = service_ports[0]
+    toward = 1 - plant_side if POOL_SYSTEMS[role] == 1 else plant_side
+    return toward, "pool system {}; matched open fixture ports {}".format(role, sorted(inferred))
 
 
 def plan_distance(first, second):
@@ -507,7 +558,12 @@ def flow_end(pipe, ports, fittings, doc_cache, splice_cache, project_schematic, 
     if schematic:
         return schematic_direction(name, sides)
     if role:
-        return model_pool_direction(role, sides, zones, drains)
+        direction, source = model_pool_direction(role, sides, zones, drains)
+        if direction is not None:
+            return direction, source
+        if "pool_terminals" not in splice_cache:
+            splice_cache["pool_terminals"] = nearby_pool_terminals(pipe.Document)
+        return direction_from_nearby_terminals(role, sides, splice_cache["pool_terminals"])
 
     votes = set()
     sources = set()
