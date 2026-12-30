@@ -27,7 +27,7 @@ SCHEMA_ID = Guid("4bc3d919-26a2-45ce-8972-68df15672771")
 MM_PER_FOOT = 304.8
 MIN_LENGTH = 500.0 / MM_PER_FOOT
 # Suction grate centers can sit slightly off the riser axis in the model.
-GRATE_ALIGN_MM = 15.0
+GRATE_ALIGN_MM = 100.0
 POSITION_TOL = 2.0 / MM_PER_FOOT
 ALIGNMENT = math.cos(math.radians(1.0))
 PAIRING_TOL = 0.01 / MM_PER_FOOT
@@ -37,10 +37,6 @@ SCHEMATIC_SYSTEMS = {
     "ABT_Vacuum Adapter 1": -1, "ABT_Vacuum Adapter 2": -1,
     "ABT_Main Drain 1": -1, "ABT_Main Drain 2": -1,
     "ABT_Main Drain 3": -1, "ABT_Main Drain 4": -1, "ABT_Main Drain 5": -1,
-}
-HEAT_PUMP_SYSTEMS = {
-    "Heat Pump Line In 1", "Heat Pump Line In 2",
-    "Heat Pump Line Out 1", "Heat Pump Line Out 2",
 }
 POOL_SYSTEMS = {
     "floor inlet": 1, "feeding inlet": 1, "water feeder": 1,
@@ -56,6 +52,7 @@ POOL_TERMINALS = {
     "main drain": ("maindrain", "suctionfittings"),
     "channel drain": ("channeldrain",),
 }
+DRAIN_ROLES = ("main drain", "channel drain")
 
 
 def category(element):
@@ -161,6 +158,14 @@ def matching_open_ports(doc, pipe_system, gap_mm, shared_role):
             if len(others) == 1 and matches[others[0]] == [key]}
 
 
+def in_shared_pipe(pipe, shared_role):
+    if not shared_role:
+        return False
+    if callable(shared_role):
+        return shared_role(pipe)
+    return pool_role(pipe) == shared_role
+
+
 def trace_side(start, excluded, pipe_system, doc_cache, virtual_ports, shared_role=None):
     """A connector graph cut at the candidate pipe and at system boundaries."""
     pending = deque([start])
@@ -175,7 +180,7 @@ def trace_side(start, excluded, pipe_system, doc_cache, virtual_ports, shared_ro
             return None
         owner = connector.Owner
         if isinstance(owner, Pipe):
-            if system_key(owner) != pipe_system and (not shared_role or pool_role(owner) != shared_role):
+            if system_key(owner) != pipe_system and not in_shared_pipe(owner, shared_role):
                 terminals[key] = connector
                 continue
         elif category(owner) not in (int(BuiltInCategory.OST_PipeFitting),
@@ -233,13 +238,14 @@ def pool_role(pipe):
     return name if name in POOL_SYSTEMS else None
 
 
-def is_pool_terminal(port, role):
+def is_pool_terminal(port, role=None):
     owner = port.Owner
     if not isinstance(owner, FamilyInstance) or category(owner) not in (
             int(BuiltInCategory.OST_PlumbingFixtures), int(BuiltInCategory.OST_PipeAccessory)):
         return False
     name = re.sub(r"[^a-z]", "", (owner.Symbol.FamilyName + owner.Name).lower())
-    return any(token in name for token in POOL_TERMINALS[role])
+    token_groups = [POOL_TERMINALS[role]] if role else POOL_TERMINALS.values()
+    return any(token in name for tokens in token_groups for token in tokens)
 
 
 def pipe_splices(pipe, splice_cache, gap_mm, shared_role=None):
@@ -276,6 +282,8 @@ def learn_pool_boundaries(pipes, roles, doc_cache, splice_cache):
             open_ports.update(side[1])
             terminals.update(side[2])
         fixtures = [port for port in terminals.values() if is_pool_terminal(port, role)]
+        if len(terminals) == 1 and not fixtures:
+            fixtures = [port for port in terminals.values() if is_pool_terminal(port)]
         if len(open_ports) != 1 or not fixtures or len(fixtures) != len(terminals):
             continue
         plant = next(iter(open_ports.values()))
@@ -304,7 +312,7 @@ def model_boundary_zones(doc, view, references):
     fixtures = FilteredElementCollector(doc, view.Id).OfCategory(
         BuiltInCategory.OST_PlumbingFixtures).OfClass(FamilyInstance)
     pools.extend(port.Origin for fixture in fixtures for port in ends(fixture)
-                 if any(is_pool_terminal(port, role) for role in POOL_SYSTEMS))
+                 if is_pool_terminal(port))
     if not pools:
         return [], []
     equipment = FilteredElementCollector(doc, view.Id).OfCategory(
@@ -325,58 +333,86 @@ def model_boundary_zones(doc, view, references):
     return plants + common_room, pools
 
 
-def drain_context(doc, view, references):
+def drain_grates(doc, view):
     # Some suction grates are geometry-only families, without MEP ports.
     fixtures = FilteredElementCollector(doc, view.Id).OfCategory(
         BuiltInCategory.OST_PlumbingFixtures).OfClass(FamilyInstance)
-    grates = [(f.Id.IntegerValue, f.Location.Point) for f in fixtures
-              if isinstance(f.Location, LocationPoint)
-              and "suctionfittings" in re.sub(r"[^a-z]", "", f.Symbol.FamilyName.lower())
-              and not ends(f)]
-    return grates, [(system, plant) for system, plant, _ in references]
+    return [(f.Id.IntegerValue, f.Location.Point) for f in fixtures
+            if isinstance(f.Location, LocationPoint)
+            and "suctionfittings" in re.sub(r"[^a-z]", "", f.Symbol.FamilyName.lower())
+            and not ends(f)]
 
 
-def drain_outlet(anchors, context):
-    """Require paired risers below grates and one corroborated service outlet."""
-    grates, references = context
-    matched, outlets = set(), []
-    for side, port in anchors:
+def is_channel_source(port):
+    """True when an open port sits on a channel-drain pipe network."""
+    owner = port.Owner
+    if isinstance(owner, Pipe):
+        return pool_role(owner) == "channel drain"
+    pending, seen = deque([owner]), set()
+    while pending:
+        element = pending.popleft()
+        key = element.Id.IntegerValue
+        if key in seen:
+            continue
+        seen.add(key)
+        if isinstance(element, Pipe):
+            if pool_role(element) == "channel drain":
+                return True
+            continue
+        if category(element) not in (int(BuiltInCategory.OST_PipeFitting),
+                                      int(BuiltInCategory.OST_PipeAccessory)):
+            continue
+        for other in ends(element):
+            for ref in physical_refs(other):
+                if ref.Owner.Id.IntegerValue != key:
+                    pending.append(ref.Owner)
+    return False
+
+
+def drain_network_direction(sides, grates):
+    """Grate risers and channel branches feed one service outlet."""
+    if any(side[2] for side in sides):
+        return None, None
+    open_ports = [(index, port) for index, side in enumerate(sides) for port in side[1].values()]
+    outlets, sources, matched = [], [], set()
+    for index, port in open_ports:
         axis = port.CoordinateSystem.BasisZ
         if abs(axis.Z) < 0.01:
-            outlets.append((side, port))
-            continue
-        if axis.Z < ALIGNMENT or not isinstance(port.Owner, Pipe):
+            outlets.append((index, port))
+        elif axis.Z >= ALIGNMENT:
+            if isinstance(port.Owner, Pipe):
+                hits = [key for key, point in grates
+                        if plan_distance(point, port.Origin) * MM_PER_FOOT <= GRATE_ALIGN_MM
+                        and 0 <= (point.Z - port.Origin.Z) * MM_PER_FOOT <= 200.0]
+                if len(hits) == 1 and hits[0] not in matched:
+                    matched.add(hits[0])
+                    sources.append((index, port, "grate"))
+                    continue
+            if is_channel_source(port):
+                sources.append((index, port, "channel"))
+                continue
             return None, None
-        hits = [key for key, point in grates
-                if plan_distance(point, port.Origin) * MM_PER_FOOT <= GRATE_ALIGN_MM
-                and 0 <= (point.Z - port.Origin.Z) * MM_PER_FOOT <= 200.0]
-        if len(hits) != 1 or hits[0] in matched:
+        else:
             return None, None
-        matched.add(hits[0])
-    if len(matched) < 2 or len(outlets) != 1:
+    if len(outlets) != 1 or len(sources) < 2:
         return None, None
-    side, outlet = outlets[0]
-    axis = outlet.CoordinateSystem.BasisZ
-    peers = {system for system, ref in references
-             if system is not None and system != system_key(outlet.Owner)
-             and ref.CoordinateSystem.BasisZ.DotProduct(axis) >= ALIGNMENT
-             and abs(ref.Origin.Z - outlet.Origin.Z) * MM_PER_FOOT <= 5.0
-             and abs((ref.Origin - outlet.Origin).DotProduct(axis)) * MM_PER_FOOT <= 5.0
-             and plan_distance(ref.Origin, outlet.Origin) * MM_PER_FOOT <= 1500.0}
-    if len(peers) < 2:
+    outlet_side, outlet = outlets[0]
+    if not any(index != outlet_side for index, _, _ in sources):
         return None, None
-    return side, "main drain; aligned suction grates {}; outlet {}".format(
-        sorted(matched), outlet.Owner.Id.IntegerValue)
+    described = sorted("{}:{}".format(kind, port.Owner.Id.IntegerValue)
+                       for _, port, kind in sources)
+    return outlet_side, "drain network; sources {}; outlet {}".format(
+        described, outlet.Owner.Id.IntegerValue)
 
 
 def model_pool_direction(role, sides, zones, drains):
     # The system name supplies the design direction; the graph supplies the
     # side. Distances locate disconnected boundaries, never flow along a pipe.
+    if role in DRAIN_ROLES and not any(side[2] for side in sides):
+        direction, source = drain_network_direction(sides, drains)
+        if direction is not None:
+            return direction, source
     anchors = [(index, port) for index, side in enumerate(sides) for port in side[1].values()]
-    if (role == "main drain" and drains and drains[0] and not any(side[2] for side in sides)
-            and any(plan_distance(port.Origin, point) * MM_PER_FOOT <= 2.0
-                    for _, port in anchors for _, point in drains[0])):
-        return drain_outlet(anchors, drains)
     fixture_sides = {index for index, side in enumerate(sides)
                      for port in side[2].values() if is_pool_terminal(port, role)}
     if role == "floor inlet":
@@ -389,8 +425,13 @@ def model_pool_direction(role, sides, zones, drains):
             side, port = filters[0]
             if (1 - side) in fixture_sides:
                 return 1 - side, "pool system floor inlet; sand filter {}".format(port.Owner.Id.IntegerValue)
-    if len(anchors) == 1 and fixture_sides and not any(
-            not is_pool_terminal(port, role) for side in sides for port in side[2].values()):
+    terminals = [(index, port) for index, side in enumerate(sides) for port in side[2].values()]
+    single_pool_terminal = (len(anchors) == 1 and len(terminals) == 1
+                            and terminals[0][0] != anchors[0][0]
+                            and is_pool_terminal(terminals[0][1]))
+    if len(anchors) == 1 and (single_pool_terminal or
+                              (fixture_sides == {1 - anchors[0][0]} and
+                               all(is_pool_terminal(port, role) for _, port in terminals))):
         plant_side, plant = anchors[0]
     else:
         plants, pools = zones
@@ -424,13 +465,37 @@ def model_pool_direction(role, sides, zones, drains):
         role, plant.Owner.Id.IntegerValue, plant.Id)
 
 
+def heat_pump_system(pipe):
+    system = pipe.MEPSystem
+    if not system:
+        return False
+    if "heat pump" in system.Name.lower():
+        return True
+    system_type = pipe.Document.GetElement(system.GetTypeId())
+    name = Element.Name.GetValue(system_type).lower() if system_type else ""
+    return "heat pump" in name
+
+
+def heat_pump_equipment(element):
+    if (not isinstance(element, FamilyInstance)
+            or category(element) != int(BuiltInCategory.OST_MechanicalEquipment)):
+        return False
+    name = re.sub(r"[^a-z]", "", (element.Symbol.FamilyName + element.Name).lower())
+    return "heatpump" in name
+
+
 def flow_end(pipe, ports, fittings, doc_cache, splice_cache, project_schematic, role, zones, drains):
     system = pipe.MEPSystem
     name = system.Name if system else ""
     schematic = project_schematic and name in SCHEMATIC_SYSTEMS
-    heat_pump = project_schematic and name in HEAT_PUMP_SYSTEMS
+    heat_pump = heat_pump_system(pipe)
     pipe_system = system_key(pipe)
-    shared_role = role if role and not schematic else None
+    if role in DRAIN_ROLES and not schematic:
+        shared_role = lambda candidate: pool_role(candidate) in DRAIN_ROLES
+    elif heat_pump:
+        shared_role = heat_pump_system
+    else:
+        shared_role = role if role and not schematic else None
     virtual_ports = (pipe_splices(pipe, splice_cache, 0.01) if heat_pump
                      else pipe_splices(pipe, splice_cache, 5.0, role if role == "channel drain" else None)
                      if role and not schematic
@@ -450,8 +515,7 @@ def flow_end(pipe, ports, fittings, doc_cache, splice_cache, project_schematic, 
         for port in side[2].values():
             if isinstance(port.Owner, Pipe):
                 continue
-            if heat_pump and (category(port.Owner) != int(BuiltInCategory.OST_MechanicalEquipment)
-                              or "HEAT PUMP" not in port.Owner.Name.upper()):
+            if heat_pump and not heat_pump_equipment(port.Owner):
                 continue
             direction = assigned_sign(port)
             if direction:
@@ -521,7 +585,8 @@ def inspect_pipes(doc, view, result):
     roles = {pipe.Id.IntegerValue: pool_role(pipe) for pipe in pipes}
     references = [] if project_schematic else learn_pool_boundaries(pipes, roles, cache, splice_cache)
     zones = ([], []) if project_schematic else model_boundary_zones(doc, view, references)
-    drains = drain_context(doc, view, references) if references and "main drain" in roles.values() else None
+    drains = (drain_grates(doc, view)
+              if not project_schematic and any(role in DRAIN_ROLES for role in roles.values()) else [])
     for pipe in pipes:
         result["visible_pipes"] += 1
         location = pipe.Location
