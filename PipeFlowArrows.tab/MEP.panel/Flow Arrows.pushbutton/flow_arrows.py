@@ -53,6 +53,8 @@ POOL_TERMINALS = {
     "channel drain": ("channeldrain",),
 }
 DRAIN_ROLES = ("main drain", "channel drain")
+POOL_FIXTURE_MAX_GAP_MM = 100.0
+POOL_FIXTURE_MAX_OFFSET_MM = 100.0
 
 
 def category(element):
@@ -125,6 +127,16 @@ def aligned_open_ports(port, other, max_gap):
             and axis.DotProduct(other.CoordinateSystem.BasisZ) < -math.cos(math.radians(3.0))
             and offset.DotProduct(axis) >= -PAIRING_TOL
             and offset.CrossProduct(axis).GetLength() <= 0.5 / MM_PER_FOOT)
+
+
+def aligned_pool_ports(port, other, max_gap, max_offset):
+    offset = other.Origin - port.Origin
+    axis = port.CoordinateSystem.BasisZ
+    axial = offset.DotProduct(axis)
+    return (axial >= -PAIRING_TOL
+            and axial <= max_gap
+            and axis.DotProduct(other.CoordinateSystem.BasisZ) < -math.cos(math.radians(3.0))
+            and offset.CrossProduct(axis).GetLength() <= max_offset)
 
 
 def matching_open_ports(doc, pipe_system, gap_mm, shared_role):
@@ -281,6 +293,64 @@ def nearby_pool_terminals(doc):
                 matches.setdefault(key, []).append((terminal, len(candidates)))
     return {key: pairs[0][0] for key, pairs in matches.items()
             if len(pairs) == 1 and pairs[0][1] == 1}
+
+
+def nearby_pool_terminals_large(doc, role):
+    """Match a unique role fixture port across a larger axial/lateral gap."""
+    fixtures = FilteredElementCollector(doc).OfCategory(
+        BuiltInCategory.OST_PlumbingFixtures).OfClass(FamilyInstance)
+    pipework = list(FilteredElementCollector(doc).OfClass(Pipe))
+    for category_id in (BuiltInCategory.OST_PipeFitting, BuiltInCategory.OST_PipeAccessory):
+        pipework.extend(FilteredElementCollector(doc).OfCategory(category_id).OfClass(FamilyInstance))
+    ports = [port for element in pipework for port in ends(element)
+             if not port.IsConnected and port.Shape == ConnectorProfileType.Round]
+    max_gap = POOL_FIXTURE_MAX_GAP_MM / MM_PER_FOOT
+    max_offset = POOL_FIXTURE_MAX_OFFSET_MM / MM_PER_FOOT
+    matches = {}
+    for fixture in fixtures:
+        for terminal in ends(fixture):
+            if (terminal.IsConnected or terminal.Shape != ConnectorProfileType.Round
+                    or not is_pool_terminal(terminal, role)):
+                continue
+            candidates = [connector_key(port) for port in ports
+                          if aligned_pool_ports(port, terminal, max_gap, max_offset)]
+            for key in candidates:
+                matches.setdefault(key, []).append((terminal, len(candidates)))
+    return {key: pairs[0][0] for key, pairs in matches.items()
+            if len(pairs) == 1 and pairs[0][1] == 1}
+
+
+def is_vent_open_end(port):
+    owner = port.Owner
+    if not isinstance(owner, FamilyInstance) or category(owner) not in (
+            int(BuiltInCategory.OST_PipeFitting), int(BuiltInCategory.OST_PipeAccessory)):
+        return False
+    name = re.sub(r"[^a-z]", "", owner.Symbol.FamilyName.lower())
+    return "vent" in name
+
+
+def direction_from_pure_pool_side(role, sides, matches):
+    """A side ending only at role fixtures sets the pool side; the other side is service."""
+    fixture_sides, matched_ids, terminal_ids = [], set(), set()
+    for index, side in enumerate(sides):
+        water_ports = [(key, port) for key, port in side[1].items()
+                       if not is_vent_open_end(port)]
+        if any(not is_pool_terminal(port, role) for port in side[2].values()):
+            continue
+        if any(key not in matches for key, _ in water_ports):
+            continue
+        matched = [key for key, _ in water_ports if key in matches]
+        if not matched and not side[2]:
+            continue
+        fixture_sides.append(index)
+        matched_ids.update(matches[key].Owner.Id.IntegerValue for key in matched)
+        terminal_ids.update(port.Owner.Id.IntegerValue for port in side[2].values())
+    if len(fixture_sides) != 1:
+        return None, None
+    side = fixture_sides[0]
+    toward = side if POOL_SYSTEMS[role] == 1 else 1 - side
+    return toward, "pool system {}; fixture side {}; matched open ports {}; terminals {}".format(
+        role, side, sorted(matched_ids), sorted(terminal_ids))
 
 
 def direction_from_nearby_terminals(role, sides, matches):
@@ -563,7 +633,14 @@ def flow_end(pipe, ports, fittings, doc_cache, splice_cache, project_schematic, 
             return direction, source
         if "pool_terminals" not in splice_cache:
             splice_cache["pool_terminals"] = nearby_pool_terminals(pipe.Document)
-        return direction_from_nearby_terminals(role, sides, splice_cache["pool_terminals"])
+        direction, source = direction_from_nearby_terminals(
+            role, sides, splice_cache["pool_terminals"])
+        if direction is not None:
+            return direction, source
+        large_key = ("pool_terminals_large", role)
+        if large_key not in splice_cache:
+            splice_cache[large_key] = nearby_pool_terminals_large(pipe.Document, role)
+        return direction_from_pure_pool_side(role, sides, splice_cache[large_key])
 
     votes = set()
     sources = set()
