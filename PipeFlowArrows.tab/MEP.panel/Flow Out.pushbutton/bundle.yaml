@@ -1,0 +1,3 @@
+title: Flow Out
+tooltip: Pick one pipe and place flow arrows outward from it into its connected branch side.
+min_revit_version: 2022
